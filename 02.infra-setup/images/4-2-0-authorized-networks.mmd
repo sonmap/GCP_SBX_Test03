@@ -1,15 +1,17 @@
 %%{init: {"flowchart": {"defaultRenderer": "elk"}} }%%
 flowchart LR
-    subgraph HUB["vpc-prod-edp-hub (gcp-prod-edp-hub-vpchost)"]
-        VM["infra-son01<br/>172.31.10.2<br/>운영자 kubectl"]
-        AN{"승인 네트워크<br/>172.31.10.0/24 · 10.250.0.0/29"}
-        PE["컨트롤 플레인 사설 IP<br/>10.253.3.2 : 443"]
-    end
-    subgraph PSA["Google 관리 · PSA 피어링"]
+    subgraph OUT["VPC 밖 · Google 관리 (PSA 피어링)"]
         POOL["Private Pool 작업자<br/>10.250.0.0/29<br/>50-workload Terraform · ALB kubectl"]
     end
-    DNS["DNS 엔드포인트<br/>gke-….gke.goog<br/>allowExternalTraffic: true + IAM"]
-    K["GKE API<br/>Namespace · PVC · Pod · Service"]
-    VM -->|"① 사설 IP ✅"| AN --> PE --> K
-    POOL -.->|"② 사설 IP ❌ 전이 라우팅 없음<br/>i/o timeout"| PE
-    POOL -->|"③ 인터넷 송신 ✅ (테스트 방식)"| DNS --> K
+    subgraph HUB["vpc-prod-edp-hub (gcp-prod-edp-hub-vpchost)"]
+        VM["infra-son01<br/>172.31.10.2<br/>운영자 kubectl"]
+    end
+    subgraph CP["GKE 컨트롤 플레인 gke-sbx-main-an3"]
+        DNS["입구 ① DNS 엔드포인트<br/>gke-….gke.goog<br/>통제: IAM"]
+        AN{"승인 네트워크<br/>172.31.10.0/24 만"}
+        PRIV["입구 ② 사설 IP<br/>10.253.3.2 : 443"]
+        API["Kubernetes API<br/>Namespace · PVC · Pod · Service"]
+    end
+    VM -->|"사설 경로"| AN --> PRIV --> API
+    POOL -->|"HTTPS + IAM 토큰 (4-1-4)"| DNS --> API
+    POOL -.->|"사설 IP ❌ 경로 없음<br/>승인 목록에 넣지 않음"| PRIV
