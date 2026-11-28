@@ -2,14 +2,14 @@
 flowchart LR
     subgraph HUB["vpc-prod-edp-hub (gcp-prod-edp-hub-vpchost)"]
         VM["infra-son01<br/>172.31.10.2<br/>운영자 kubectl"]
-        PE["컨트롤 플레인 사설 엔드포인트<br/>10.253.3.2 : 443<br/>(gke-sbx-main-an3)"]
+        AN{"승인 네트워크<br/>172.31.10.0/24 · 10.250.0.0/29"}
+        PE["컨트롤 플레인 사설 IP<br/>10.253.3.2 : 443"]
     end
-    subgraph PSA["PSA 피어링 · psa-prod-edp-cloudbuild 10.250.0.0/24"]
-        POOL["Private Pool 작업자<br/>pool-sbxtest01 · 10.250.0.0/29<br/>50-workload Terraform · ALB kubectl"]
+    subgraph PSA["Google 관리 · PSA 피어링"]
+        POOL["Private Pool 작업자<br/>10.250.0.0/29<br/>50-workload Terraform · ALB kubectl"]
     end
-    AN{"승인 네트워크<br/>privateEndpointEnforcementEnabled: true"}
-    VM -->|"출발지 172.31.10.0/24"| AN
-    POOL -->|"출발지 10.250.0.0/29 · 피어링"| AN
-    AN -->|"목록에 있음 → 통과"| PE
-    AN -.->|"목록에 없음 → 연결 끊음<br/>i/o timeout · 000"| X["거절"]
-    PE --> K["GKE API<br/>Namespace · PVC · Pod · Service"]
+    DNS["DNS 엔드포인트<br/>gke-….gke.goog<br/>allowExternalTraffic: true + IAM"]
+    K["GKE API<br/>Namespace · PVC · Pod · Service"]
+    VM -->|"① 사설 IP ✅"| AN --> PE --> K
+    POOL -.->|"② 사설 IP ❌ 전이 라우팅 없음<br/>i/o timeout"| PE
+    POOL -->|"③ 인터넷 송신 ✅ (테스트 방식)"| DNS --> K

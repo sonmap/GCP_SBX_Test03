@@ -3251,7 +3251,7 @@ cd ~/GCP_SBX_Test03   # 저장소 루트에서 실행 (상대 경로 사용)
 | 조건 | 이유 | 확인 |
 |---|---|---|
 | Private Pool → `registry.terraform.io` · `releases.hashicorp.com` HTTPS | Kubernetes provider 는 Google 관리 provider 가 아니라 실행할 때 내려받습니다 | 아래 점검 빌드 |
-| Private Pool → GKE 컨트롤 플레인 사설 IP `10.253.3.2` | Terraform 이 kubeconfig 없이 접근 토큰으로 클러스터에 접속합니다 (`GKE_ENDPOINT_MODE: internal`) | 4-1-4 |
+| Private Pool → GKE DNS 엔드포인트 (외부 허용) | Terraform 이 kubeconfig 없이 접근 토큰으로 클러스터에 접속합니다 (`GKE_ENDPOINT_MODE: dns`) | 4-1-4 |
 | `tf-manager` 의 `roles/container.admin` | Namespace · Pod · PV 생성 | 1-7절 |
 | Private Pool → `cloudidentity.googleapis.com` (신규 과제만) | `05-group` 이 그룹을 만듭니다. 이 API 는 Restricted VIP 에서 지원되지 않으므로, Pool 이 Google API 를 Restricted VIP 로만 내보내면 실패합니다 | 첫 신규 과제 배포에서 확인. 실패하면 그룹은 수동 생성하고 `manage_group: false` 로 요청 |
 
@@ -3389,34 +3389,38 @@ gcloud builds worker-pools describe pool-sbxtest01 --project="${SBX_GKE_PROJECT}
 
 `gcp-sbx-gke01` 확인값: `Concurrent Private Pool Build CPUs` = **4** → `e2-standard-4` 는 1대만 떠서 교착, `e2-standard-2` 는 2대(4 vCPU)가 떠서 정상. `RUNNING  e2-standard-2` 이면 2차 문서의 요청을 **번호를 올려** 다시 게시합니다. 취소된 Infrastructure Manager 배포는 다음 실행에서 이어서 적용됩니다. 2 vCPU 로도 멈추면 ① 의 할당량 값을 보고 콘솔 **IAM 및 관리자 → 할당량**에서 Cloud Build Private Pool 동시 vCPU 증설을 요청합니다.
 
-#### 4-1-4. Private Pool → GKE 컨트롤 플레인 사설 IP 접속
+#### 4-1-4. Private Pool → GKE 접속 · DNS 엔드포인트 외부 허용
 
-`50-workload`(Terraform)와 ALB 단계(`kubectl`)는 **컨트롤 플레인 사설 IP `10.253.3.2`** 로 GKE 에 접속합니다(`provisioner-env.yaml` 의 `GKE_ENDPOINT_MODE: internal`). DNS 엔드포인트(`gke-….gke.goog`)는 쓰지 않으므로 인터넷을 거치지 않고, 외부 허용도 필요 없습니다.
+`50-workload`(Terraform)와 ALB 단계(`kubectl`)는 클러스터의 **DNS 엔드포인트**(`gke-….gke.goog`)로 GKE 에 접속합니다(`provisioner-env.yaml` 의 `GKE_ENDPOINT_MODE: dns`).
 
 ```mermaid
 flowchart LR
-    P["Private Pool 작업자<br/>10.250.0.0/29"] -->|"PSA 피어링"| H["vpc-prod-edp-hub"]
-    H --> CP["컨트롤 플레인 사설 IP<br/>10.253.3.2 :443"]
-    CP -->|"승인 네트워크에 10.250.0.0/29 가 있어야 통과"| K["GKE API · Namespace · Pod"]
+    P["Private Pool 작업자<br/>10.250.0.0/29"] -->|"PSA 피어링 → hub"| H["vpc-prod-edp-hub"]
+    H -.->|"❌ 전이 라우팅 없음<br/>i/o timeout"| CP["컨트롤 플레인 사설 IP<br/>10.253.3.2"]
+    P -->|"인터넷 송신 (4-1-1)"| D["DNS 엔드포인트<br/>gke-….gke.goog"]
+    D -->|"allowExternalTraffic: true<br/>+ IAM container.clusters.connect"| K["GKE API"]
 ```
 
-| 조건 | 확인 |
-|---|---|
-| 승인 네트워크에 Pool 대역 `10.250.0.0/29` | 아래 명령 (없으면 4-2-0 ⑥) |
-| `GKE_ENDPOINT_MODE: internal` 로 게시된 릴리스 | 2차 문서 1번 (바꾼 뒤 다시 게시) |
-
-DNS 엔드포인트 방식(`dns`)으로 `403 (Forbidden)` HTML 오류가 났다면, Pool 이 인터넷으로 나가 VPC 밖 요청으로 거절된 것입니다(`allowExternalTraffic: false`). 사설 IP 방식으로 바꾸면 이 문제가 없습니다.
+| 방식 | 결과 | 이유 |
+|---|---|---|
+| 사설 IP `10.253.3.2` (`internal`) | `dial tcp 10.253.3.2:443: i/o timeout` | Pool(PSA 피어링)과 컨트롤 플레인은 둘 다 Google 관리 네트워크에서 hub 에 연결됩니다. 피어링은 **전이 라우팅을 하지 않아** 승인 네트워크에 Pool 대역이 있어도 닿지 않습니다. 운영에서 쓰려면 Pool 전용 VPC + HA VPN 이 필요합니다([참고](reference/cloudbuild-private-gke-vpn-design.md)) |
+| DNS 엔드포인트, 외부 차단 | `403 (Forbidden)` HTML | Pool 은 인터넷으로 나가므로 VPC 밖 요청으로 거절됩니다 |
+| **DNS 엔드포인트, 외부 허용 (테스트)** | 성공 | IAM 권한(`container.clusters.connect`)이 있는 계정만 들어옵니다. 공개 IP 엔드포인트는 계속 꺼져 있습니다 |
 
 ```bash
-# 실행 위치: infra-son01 | 대상: 클러스터 gke-sbx-main-an3 (gcp-sbx-gke01) | 실행 계정: user01@sonmap.net
+# 실행 위치: infra-son01 | 대상: 클러스터 gke-sbx-main-an3 (gcp-sbx-gke01) | 실행 계정: user01@sonmap.net | 가장: tf-manager
 export SBX_GKE_PROJECT="gcp-sbx-gke01"
 export REGION="asia-northeast3"
 export MAIN_CLUSTER="gke-sbx-main-an3"
 export ADMIN_ACCOUNT="user01@sonmap.net"
-# 10.250.0.0/29 가 목록에 있어야 합니다
+export TF_MANAGER="tf-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
+gcloud container clusters update "${MAIN_CLUSTER}" --project="${SBX_GKE_PROJECT}" --region="${REGION}" \
+  --enable-dns-access \
+  --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${TF_MANAGER}"
+# 확인 → allowExternalTraffic: true · enablePublicEndpoint: false
 gcloud container clusters describe "${MAIN_CLUSTER}" --project="${SBX_GKE_PROJECT}" --region="${REGION}" \
   --account="${ADMIN_ACCOUNT}" \
-  --format="value(privateClusterConfig.privateEndpoint,masterAuthorizedNetworksConfig.cidrBlocks[].cidrBlock)"
+  --format="yaml(controlPlaneEndpointsConfig.dnsEndpointConfig.allowExternalTraffic,controlPlaneEndpointsConfig.ipEndpointsConfig.enablePublicEndpoint)"
 ```
 
 **State 확인 (2차 배포 후에만 · 지금은 건너뜀)**
@@ -3555,7 +3559,7 @@ VM 에 다시 SSH 접속한 뒤 4-2-0-1 을 다시 실행해 `내부 IP : 172.31
 | 대역 | 누구 | 무엇을 하나 | 빠지면 |
 |---|---|---|---|
 | `172.31.10.0/24` | `infra-son01` (172.31.10.2) | 운영자 `kubectl` (4절 점검 · 확인) | 4-2-0 ④ `000` · `kubectl … EOF` |
-| `10.250.0.0/29` | Private Pool 작업자 (`pool-sbxtest01`, 3-17-2 의 `--peered-network-ip-range`) | `50-workload` Terraform 의 Namespace · Pod 생성, ALB 단계의 NEG 확인 | 2차 배포 `dial tcp 10.253.3.2:443: i/o timeout` |
+| `10.250.0.0/29` | Private Pool 작업자 (`pool-sbxtest01`, 3-17-2 의 `--peered-network-ip-range`) | 사설 IP 방식(`internal`)으로 바꿀 때 필요. 지금(`dns`)은 DNS 엔드포인트로 접속하므로 영향 없음 | 사설 IP 방식에서 `i/o timeout` (전이 라우팅이 없으면 목록에 있어도 timeout · 4-1-4) |
 
 `10.250.0.0/29` 는 PSA 범위 `10.250.0.0/24` 안의 Pool 전용 대역(IP 8개)입니다. 목록은 접속 시도만 허용하고, 실제 작업은 여전히 IAM 권한(`tf-manager` 의 `container.admin`)이 있어야 합니다. 공개 엔드포인트는 계속 꺼져 있습니다(`enablePublicEndpoint: false`).
 
@@ -3602,7 +3606,7 @@ gcloud builds submit --no-source --config=/tmp/check-cp.yaml --project="${SBX_GK
 | 결과 | 의미 |
 |---|---|
 | `CP 10.253.3.2:443 → 401` 또는 `403` | 연결 성공 (인증 없이 보낸 요청이라 401 · 403 이 정상) |
-| `CP 연결 실패` · `000` | 승인 목록에 `10.250.0.0/29` 가 없거나 반영 전 (몇 분 뒤 다시) · 경로 · 방화벽 확인 |
+| `CP 연결 실패` · `000` | Pool → 사설 IP 경로 없음 (피어링 전이 라우팅 없음). 테스트는 DNS 엔드포인트 방식(4-1-4)을 씁니다 |
 
 
 #### 4-2-1. StorageClass 생성
