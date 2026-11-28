@@ -3548,10 +3548,16 @@ VM 에 다시 SSH 접속한 뒤 4-2-0-1 을 다시 실행해 `내부 IP : 172.31
 
 ⑥ 승인 네트워크에 `infra-son01` 과 Private Pool 대역 넣기 · ③ 의 `cidrBlocks` 에 `172.31.10.0/24` · `10.250.0.0/29` 가 없으면 실행합니다.
 
-| 대역 | 누구 | 왜 |
-|---|---|---|
-| `172.31.10.0/24` | `infra-son01` (172.31.10.x) | 4절 `kubectl` |
-| `10.250.0.0/29` | Private Pool 작업자 | `50-workload` Terraform · ALB 단계의 `kubectl` |
+![승인 네트워크 · infra-son01 과 Private Pool](images/4-2-0-authorized-networks.png)
+
+승인 네트워크는 **컨트롤 플레인(`10.253.3.2`)에 접속해도 되는 출발지 IP 목록**입니다. 컨트롤 플레인에 접속하는 곳은 두 군데이므로 두 대역이 모두 있어야 합니다.
+
+| 대역 | 누구 | 무엇을 하나 | 빠지면 |
+|---|---|---|---|
+| `172.31.10.0/24` | `infra-son01` (172.31.10.2) | 운영자 `kubectl` (4절 점검 · 확인) | 4-2-0 ④ `000` · `kubectl … EOF` |
+| `10.250.0.0/29` | Private Pool 작업자 (`pool-sbxtest01`, 3-17-2 의 `--peered-network-ip-range`) | `50-workload` Terraform 의 Namespace · Pod 생성, ALB 단계의 NEG 확인 | 2차 배포 `dial tcp 10.253.3.2:443: i/o timeout` |
+
+`10.250.0.0/29` 는 PSA 범위 `10.250.0.0/24` 안의 Pool 전용 대역(IP 8개)입니다. 목록은 접속 시도만 허용하고, 실제 작업은 여전히 IAM 권한(`tf-manager` 의 `container.admin`)이 있어야 합니다. 공개 엔드포인트는 계속 꺼져 있습니다(`enablePublicEndpoint: false`).
 
 `privateEndpointEnforcementEnabled: true` 라서 사설 IP 로 접속해도 이 목록에 없으면 연결이 끊깁니다(④ 가 `000`). VM 이 `172.31.10.0/24` 밖에 있거나, 클러스터를 Pool 대역 없이 만든 경우가 이 상황입니다. 이 명령은 목록을 **통째로 바꿉니다**.
 
@@ -3571,6 +3577,33 @@ gcloud container clusters update "${MAIN_CLUSTER}" --project="${SBX_GKE_PROJECT}
 gcloud container clusters describe "${MAIN_CLUSTER}" --project="${SBX_GKE_PROJECT}" --region="${REGION}" \
   --account="${ADMIN_ACCOUNT}" --format="value(masterAuthorizedNetworksConfig.cidrBlocks[].cidrBlock)"
 ```
+
+⑦ Private Pool 에서 컨트롤 플레인 접속 확인 · 2차 배포 전에 한 번 (1분)
+
+```bash
+# 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 (Private Pool) | 실행 계정: user01@sonmap.net | 워크로드 실행: tf-manager
+export SBX_GKE_PROJECT="gcp-sbx-gke01"
+export REGION="asia-northeast3"
+export ADMIN_ACCOUNT="user01@sonmap.net"
+export TF_MANAGER="tf-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
+cat > /tmp/check-cp.yaml <<YAML
+steps:
+- name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+  entrypoint: bash
+  args: ["-c", "hostname -I; curl -sk -m 15 -o /dev/null -w 'CP 10.253.3.2:443 → %{http_code}\\\\n' https://10.253.3.2/version || echo 'CP 연결 실패'"]
+options:
+  pool: {name: projects/${SBX_GKE_PROJECT}/locations/${REGION}/workerPools/pool-sbxtest01}
+  logging: CLOUD_LOGGING_ONLY
+YAML
+gcloud builds submit --no-source --config=/tmp/check-cp.yaml --project="${SBX_GKE_PROJECT}" --region="${REGION}" \
+  --account="${ADMIN_ACCOUNT}" --service-account="projects/${SBX_GKE_PROJECT}/serviceAccounts/${TF_MANAGER}"
+```
+
+| 결과 | 의미 |
+|---|---|
+| `CP 10.253.3.2:443 → 401` 또는 `403` | 연결 성공 (인증 없이 보낸 요청이라 401 · 403 이 정상) |
+| `CP 연결 실패` · `000` | 승인 목록에 `10.250.0.0/29` 가 없거나 반영 전 (몇 분 뒤 다시) · 경로 · 방화벽 확인 |
+
 
 #### 4-2-1. StorageClass 생성
 
