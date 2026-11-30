@@ -1,11 +1,19 @@
 # 요청 접수 API 와 요청 형식
 
-Cloud Run 이 승인된 요청 JSON 을 받아 검증하고 Cloud Build 를 시작합니다.
+Cloud Run(Provisioner)이 승인된 요청 JSON 을 받아 검증하고 Cloud Build 를 시작하며, 결과를 조회로 알려 줍니다. 포탈은 이 서비스를 직접 호출합니다.
+
+| 주소 | 용도 |
+|---|---|
+| `POST /provision` | 접수. 본문 `{"request_id": "…"}` (JSON 은 요청 버킷 `approved/<요청번호>/request.json` 에 먼저 업로드) |
+| `GET /requests/<요청번호>` | 결과 조회: 상태 · 단계 · 접속 주소 · 실패 위치 |
+| `GET /healthz` | 동작 확인 |
+
+요청 · 응답 형식은 [포탈 연동 규격](../README.md#포탈-연동-규격)에 있습니다.
 
 | 파일 | 역할 |
 |---|---|
 | `sandbox-request.schema.json` | 요청 형식 (schema 2.0) |
-| `main.py` | 형식 · 환경 규칙 · 이전 적용분과의 비교, 번들 생성, 빌드 시작 |
+| `main.py` | 형식 · 환경 규칙 · 이전 적용분과의 비교, 번들 생성, 빌드 시작, 결과 조회 |
 | `provisioner-env.yaml` | 환경마다 다른 값 (프로젝트 · 도메인 · 영역 · 이름 규칙) |
 | `examples/` | 신규 · 이전 · 다중 컨테이너 예시 |
 

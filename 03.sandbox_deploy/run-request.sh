@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# 2nd deployment in one command: build the request (2-2), check it, publish it and
-# start the Workflow (3). The request number is chosen automatically.
+# Plays the portal for one task request, from infra-son01:
+#   build the request JSON -> upload it to the request bucket -> call Cloud Run /provision
+#   -> (with --watch) poll GET /requests/<id> until the task is ready.
+# The request number is chosen automatically.
 #
 # Usage (infra-son01, repository root):
 #   ./03.sandbox_deploy/run-request.sh test-task01-general.json
-#   ./03.sandbox_deploy/run-request.sh test-task11-sa.json
+#   ./03.sandbox_deploy/run-request.sh test-task11-sa.json --watch
 #
-# Optional environment overrides: JUPYTER_IMAGE_NAME, JUPYTER_IMAGE_TAG, BILLING_ACCOUNT.
+# Optional environment overrides: JUPYTER_IMAGE_NAME, JUPYTER_IMAGE_TAG, BILLING_ACCOUNT,
+# CALLER_SA (the account that calls Cloud Run, i.e. the portal's identity).
 set -euo pipefail
 
-EXAMPLE="${1:?usage: $0 <example file in 03.sandbox_deploy/03.1.request/examples/>}"
+EXAMPLE="${1:?usage: $0 <example file in 03.sandbox_deploy/03.1.request/examples/> [--watch]}"
+WATCH="${2:-}"
 SBX_GKE_PROJECT="gcp-sbx-gke01"
 REGION="asia-northeast3"
 ADMIN_ACCOUNT="user01@sonmap.net"
 TF_MANAGER="tf-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
+CALLER_SA="${CALLER_SA:-sbx-manager@gcp-sbx-gke01.iam.gserviceaccount.com}"
 BUNDLE_BUCKET="gcp-sbx-gke01-sbxtest01-bundles"
 REQUEST_BUCKET="gcp-sbx-gke01-sbxtest01-requests"
 AR_REPO="asia-northeast3-docker.pkg.dev/gcp-prod-edp-edge-509423/ar-sbxtest01-platform"
@@ -72,13 +77,28 @@ print(f"{'billing_account':16}: {billing}")
 print(f"{'release_id':16}: {request['source']['release_id']}")
 PY
 
-echo "== 5/5 게시 · Workflow 실행"
+echo "== 5/5 업로드 · Cloud Run 호출 (포탈이 하는 두 가지)"
 REQUEST_URI="gs://${REQUEST_BUCKET}/approved/${REQUEST_ID}/request.json"
 gcloud storage cp --if-generation-match=0 "${OUT}" "${REQUEST_URI}" --account="${ADMIN_ACCOUNT}"
-GENERATION="$(gcloud storage objects describe "${REQUEST_URI}" --account="${ADMIN_ACCOUNT}" --format='value(generation)')"
-SHA256="$(sha256sum "${OUT}" | cut -d' ' -f1)"
-gcloud workflows run workflow-sbxtest01-provision \
-  --project="${SBX_GKE_PROJECT}" --location="${REGION}" --account="${ADMIN_ACCOUNT}" \
-  --data="{\"request_id\":\"${REQUEST_ID}\",\"approved_json_uri\":\"${REQUEST_URI}\",\"generation\":${GENERATION},\"sha256\":\"${SHA256}\"}" \
-  --format="value(state)"
-echo "→ SUCCEEDED 면 접수 완료. 진행 확인: README 4번 (TASK_NAME=${TASK})"
+PROVISIONER_URL="$(gcloud run services describe run-sbxtest01-provisioner --project="${SBX_GKE_PROJECT}" \
+  --region="${REGION}" --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${TF_MANAGER}" \
+  --format='value(status.url)' 2>/dev/null)"
+ID_TOKEN="$(gcloud auth print-identity-token --account="${ADMIN_ACCOUNT}" \
+  --impersonate-service-account="${CALLER_SA}" --audiences="${PROVISIONER_URL}" 2>/dev/null)"
+RESPONSE="$(curl -sS -X POST "${PROVISIONER_URL}/provision" \
+  -H "Authorization: Bearer ${ID_TOKEN}" -H "Content-Type: application/json" \
+  -d "{\"request_id\":\"${REQUEST_ID}\"}" -w '\n%{http_code}')"
+HTTP_CODE="$(echo "${RESPONSE}" | tail -n1)"
+echo "${RESPONSE}" | sed '$d'
+echo "HTTP ${HTTP_CODE}"
+case "${HTTP_CODE}" in
+  202) echo "→ 접수 완료. 상태 조회: ./03.sandbox_deploy/request-status.sh ${REQUEST_ID} --watch" ;;
+  400) echo "→ 요청 거절. 위 error 를 확인하세요."
+       echo "   error 가 'approved_json_uri' · 'generation' · 'sha256' 이면 Cloud Run 이 예전 버전입니다 → README 1번(릴리스 게시) 후 다시."
+       exit 1 ;;
+  401|403) echo "→ 호출 권한 없음. ${CALLER_SA} 의 roles/run.invoker (1차 3-21) 와 user01 의 가장 권한(1-8)을 확인하세요."; exit 1 ;;
+  *) echo "→ 호출 실패"; exit 1 ;;
+esac
+if [ "${WATCH}" = "--watch" ]; then
+  exec "${ROOT}/03.sandbox_deploy/request-status.sh" "${REQUEST_ID}" --watch
+fi

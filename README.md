@@ -13,7 +13,7 @@
 
 ```mermaid
 flowchart LR
-    P["포털<br/>과제 요청 JSON"] --> W["Workflows → Cloud Run<br/>검증"]
+    P["포털<br/>과제 요청 JSON"] --> W["Cloud Run Provisioner<br/>검증 · 결과 조회"]
     W --> B["Infrastructure Manager<br/>그룹 · 프로젝트 · IAM · BQ · GCS · 워크로드"]
     B --> K["GKE Autopilot<br/>Namespace · Pod · PVC · Service"]
     B --> R["Runner"] --> L["내부 ALB<br/>백엔드 · URL Map 규칙"]

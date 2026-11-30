@@ -4,8 +4,10 @@
 
 ```mermaid
 flowchart LR
-    J["요청 JSON<br/>(포털 · 지금은 수동)"] --> G["GCS approved/"]
-    G --> W["Workflow"] --> R["Cloud Run<br/>검증 · 번들"]
+    J["포탈<br/>(테스트: run-request.sh)"] -->|"① 요청 JSON 업로드"| G["GCS approved/"]
+    J -->|"② POST /provision"| R["Cloud Run Provisioner<br/>검증 · 번들"]
+    G --> R
+    J -.->|"③ GET /requests/요청번호"| R
     R --> B["Infrastructure Manager<br/>05 → 10 → 30 → 40 → 50<br/>배포 · State 과제 × 단계별"]
     B --> C["Runner<br/>ALB 연결 · 확인 · 기록"]
 ```
@@ -31,13 +33,13 @@ flowchart TD
     subgraph EACH["과제마다 · 변경할 때마다"]
         S21["2-1 · 이미지 digest 확인"]
         S22["2-2 · 요청 JSON 만들기<br/>예시 + release_id + digest + 결제 계정<br/>→ .local/REQ-….json"]
-        S3["3 · 점검 → GCS 에 올리기 → Workflow 실행<br/>(접수만 · 몇 초)"]
-        S4["4 · 결과 확인<br/>빌드 · 배포 상태 반복 조회 (10~20분)"]
+        S3["3 · 점검 → GCS 에 올리기 → Cloud Run 호출<br/>(접수만 · 몇 초)"]
+        S4["4 · 결과 조회<br/>GET /requests/요청번호 반복 (10~20분)"]
     end
     S1 --> S22
     S20 --> S21 --> S22 --> S3 --> S4
     S4 -->|"FAILED"| FIX["원인 수정 → 2-2 를 번호 올려 다시"]
-    S4 -->|"[OK] … reconcile complete"| URL["https://sbx.sonmap.net/general/task01/"]
+    S4 -->|"SUCCEEDED"| URL["https://sbx.sonmap.net/general/task01/"]
 ```
 
 **3번을 실행한 뒤 자동으로 일어나는 일**
@@ -45,9 +47,8 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     autonumber
-    actor U as 운영자 (infra-son01 · user01)
+    actor U as 포탈 (테스트: infra-son01 · run-request.sh)
     participant G as GCS requests/approved
-    participant W as Workflow<br/>workflow-sbxtest01-provision
     participant R as Cloud Run<br/>run-sbxtest01-provisioner
     participant B as GCS bundles
     participant CB as Cloud Build (바깥)<br/>Private Pool · tf-manager
@@ -56,18 +57,15 @@ sequenceDiagram
     participant L as 공유 내부 ALB
 
     U->>G: 요청 JSON 올리기 (번호당 1번만)
-    U->>W: 실행 (request_id · 위치 · generation · sha256)
-    W->>R: 요청 전달
-    R->>G: 요청 읽기 · 파일 무결성 확인
+    U->>R: POST /provision (request_id)
+    R->>G: 요청 읽기 (generation 고정)
     R->>R: 형식 · 값 검사 (image digest · 영역 · 이름 규칙 …)
     alt 검사 실패
-        R-->>W: 400 오류
-        W-->>U: state FAILED (여기서 끝 · 아무것도 안 만들어짐)
+        R-->>U: 400 + error (여기서 끝 · 아무것도 안 만들어짐)
     else 검사 통과
         R->>B: 단계별 Terraform 묶음 · 승인 요청 저장
         R->>CB: 빌드 1개 시작
-        R-->>W: 접수 완료
-        W-->>U: state SUCCEEDED (접수만 된 것)
+        R-->>U: 202 ACCEPTED (접수만 된 것)
         loop 5단계 순서대로
             CB->>IM: deployments apply (단계 1개)
             IM->>IM: Terraform 실행 · State 저장
@@ -77,7 +75,10 @@ sequenceDiagram
         CB->>K: alb 단계 · Pod 의 NEG 확인
         CB->>L: 백엔드 서비스 · URL 경로 규칙 추가
         CB->>B: 적용된 요청 기록 (applied-request.json)
-        CB-->>U: 로그 마지막 줄 [OK] Sandbox task01 reconcile complete
+        loop 완료될 때까지 (예: 1분마다)
+            U->>R: GET /requests/요청번호
+            R-->>U: RUNNING (단계 상태) → SUCCEEDED (접속 주소) 또는 FAILED (실패 위치)
+        end
     end
 ```
 
@@ -265,18 +266,23 @@ gcloud artifacts docker images describe "${AR_REPO}/${JUPYTER_IMAGE}" \
   --format='value(image_summary.digest)'
 ```
 
-### 2-2 · 3 한 번에 · 권장
+### 2-2 · 3 · 4 한 번에 · 권장 (포탈 흉내)
 
-2-2(요청 파일) · 점검 · 3(게시 · 실행)을 **스크립트 하나**로 합니다. 최신 릴리스 · 이미지 digest · 결제 계정 · **다음 요청 번호**를 스크립트가 알아서 정하므로 블록을 복사하다 생기는 실수(자리표시 · 번호 중복)가 없습니다.
+`run-request.sh` 는 **포탈이 하는 일을 infra-son01 에서 그대로 흉내** 냅니다: 요청 JSON 준비 → 버킷에 업로드 → Cloud Run `POST /provision` 호출 → (`--watch`) `GET /requests/<요청번호>` 로 결과 조회. 최신 릴리스 · 이미지 digest · 결제 계정 · **다음 요청 번호**를 스크립트가 정하므로 블록을 복사하다 생기는 실수(자리표시 · 번호 중복)가 없습니다.
 
 ```bash
-# 실행 위치: infra-son01 · ~/GCP_SBX_Test03 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net
+# 실행 위치: infra-son01 · ~/GCP_SBX_Test03 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: sbx-manager (포탈 역할)
 cd ~/GCP_SBX_Test03
 git pull -q origin main
-./03.sandbox_deploy/run-request.sh test-task01-general.json
+./03.sandbox_deploy/run-request.sh test-task01-general.json --watch
 ```
 
-task11 · task21 은 `test-task11-sa.json` · `test-task21-com.json` 으로 바꿉니다. 아래 2-2 · 3 은 같은 일을 단계별로 나눈 것입니다.
+| 스크립트 | 포탈의 어떤 동작인가 |
+|---|---|
+| `run-request.sh <예시 파일> [--watch]` | 과제 신청: 업로드 + `POST /provision` |
+| `request-status.sh <요청번호> [--watch]` | 결과 확인: `GET /requests/<요청번호>` (1분마다 반복) |
+
+task11 · task21 은 `test-task11-sa.json` · `test-task21-com.json` 으로 바꿉니다. 아래 2-2 · 3 · 4 는 같은 일을 단계별로 나눈 것입니다.
 
 ### 2-2. 요청 파일 만들기 (task01)
 
@@ -331,16 +337,20 @@ grep -n '"image"\|"release_id"\|"billing_account"\|"request_id"' ".local/${REQUE
 
 ## 3. 게시와 실행
 
+포탈이 하는 두 가지(업로드 · Cloud Run 호출)를 손으로 합니다. Cloud Run 은 요청 번호만 받으면 버킷에서 JSON 을 읽습니다.
+
 ```bash
-# 실행 위치: infra-son01 · ~/GCP_SBX_Test03 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net
+# 실행 위치: infra-son01 · ~/GCP_SBX_Test03 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: sbx-manager (포탈 역할)
 cd ~/GCP_SBX_Test03
 export SBX_GKE_PROJECT="gcp-sbx-gke01"
 export REGION="asia-northeast3"
 export ADMIN_ACCOUNT="user01@sonmap.net"
 export TF_MANAGER="tf-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
+export SBX_MANAGER="sbx-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
 export REQUEST_BUCKET="gcp-sbx-gke01-sbxtest01-requests"
 export REQUEST_ID="REQ-TEST-TASK01-005"   # 2-2 와 같은 값
 export REQUEST_URI="gs://${REQUEST_BUCKET}/approved/${REQUEST_ID}/request.json"
+export PROVISIONER_URL="$(gcloud run services describe run-sbxtest01-provisioner --project="${SBX_GKE_PROJECT}" --region="${REGION}" --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${TF_MANAGER}" --format='value(status.url)')"
 # 올리기 전 점검 · 자리표시(<…>, 000000-…)가 남아 있으면 올리지 않고 멈춥니다. 한 번 올린 번호는 다시 쓸 수 없습니다.
 if python3 - ".local/${REQUEST_ID}.json" <<'PY'
 import json, re, sys
@@ -354,12 +364,13 @@ ok = r["request_id"] == sys.argv[1].split("/")[-1][:-5] and re.fullmatch(r"[a-z0
 sys.exit(0 if ok else 1)
 PY
 then
+  # ① 업로드
   gcloud storage cp --if-generation-match=0 ".local/${REQUEST_ID}.json" "${REQUEST_URI}" --account="${ADMIN_ACCOUNT}" && \
-  export GENERATION="$(gcloud storage objects describe "${REQUEST_URI}" --account="${ADMIN_ACCOUNT}" --format='value(generation)')" && \
-  export SHA256="$(sha256sum ".local/${REQUEST_ID}.json" | cut -d' ' -f1)" && \
-  gcloud workflows run workflow-sbxtest01-provision \
-    --project="${SBX_GKE_PROJECT}" --location="${REGION}" --account="${ADMIN_ACCOUNT}" \
-    --data="{\"request_id\":\"${REQUEST_ID}\",\"approved_json_uri\":\"${REQUEST_URI}\",\"generation\":${GENERATION},\"sha256\":\"${SHA256}\"}"
+  # ② Cloud Run 직접 호출 (포탈 역할 계정의 ID 토큰)
+  export ID_TOKEN="$(gcloud auth print-identity-token --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${SBX_MANAGER}" --audiences="${PROVISIONER_URL}")" && \
+  curl -sS -X POST "${PROVISIONER_URL}/provision" \
+    -H "Authorization: Bearer ${ID_TOKEN}" -H "Content-Type: application/json" \
+    -d "{\"request_id\":\"${REQUEST_ID}\"}" -w '\nHTTP %{http_code}\n'
 else
   echo "요청 파일 점검 실패 → 올리지 않았습니다. 2-2 를 다시 실행하세요 (번호는 그대로 써도 됩니다)."
 fi
@@ -367,11 +378,43 @@ fi
 
 | 결과 | 의미 |
 |---|---|
-| `state: SUCCEEDED` | **접수** 완료. 실제 작업은 4번의 Cloud Build 에서 진행 |
-| `412` · `Precondition` | 같은 `request_id` 가 이미 게시됨 → 2-2 에서 `REQUEST_ID` 번호를 올려 다시 |
-| `FAILED` + `request schema validation failed` | 요청 값 오류 → 메시지의 항목을 고쳐 2-2 를 **번호를 올려** 다시 (예: `image` 에 `<…>` 가 남음 = digest 미입력) |
+| `HTTP 202` · `"status":"ACCEPTED"` | **접수** 완료. 실제 작업은 Cloud Build 에서 진행 → 4번으로 결과 조회 |
+| `412` · `Precondition` (업로드 단계) | 같은 `request_id` 가 이미 게시됨 → 2-2 에서 `REQUEST_ID` 번호를 올려 다시 |
+| `HTTP 400` + `request schema validation failed` | 요청 값 오류 → 메시지의 항목을 고쳐 2-2 를 **번호를 올려** 다시 (예: `image` 에 `<…>` 가 남음 = digest 미입력) |
+| `HTTP 400` + `'approved_json_uri'` | Cloud Run 이 예전 버전 → 1번(릴리스 게시) 후 다시 |
+| `HTTP 401` · `403` | 호출 권한 없음 → 1차 3-21 (`run.invoker`) · 1-8 (가장 권한) |
+| `"duplicate":true` | 같은 요청 번호가 이미 접수됨. 다시 실행하지 않고 기존 빌드를 알려 줌 |
 
 ## 4. 결과 확인
+
+**포탈과 같은 방법 · Cloud Run 에 결과를 물어봅니다.** `--watch` 를 붙이면 1분마다 다시 물어보고, 끝나면 멈춥니다.
+
+```bash
+# 실행 위치: infra-son01 · ~/GCP_SBX_Test03 | 대상: Cloud Run run-sbxtest01-provisioner | 실행 계정: user01@sonmap.net | 가장: sbx-manager (포탈 역할)
+cd ~/GCP_SBX_Test03
+./03.sandbox_deploy/request-status.sh REQ-TEST-TASK01-005 --watch
+```
+
+```text
+[RUNNING] REQ-TEST-TASK01-005  task=task01  project=gcp-sbx-edp-task01
+  build  : 428cdcc8-… WORKING   terraform=WORKING  alb=QUEUED
+  stage  : group        ACTIVE
+  stage  : project      ACTIVE
+  stage  : project-iam  UPDATING
+  stage  : data         NOT_CREATED
+  stage  : workload     NOT_CREATED
+  url    : https://sbx.sonmap.net/general/task01/
+```
+
+| 상태 | 의미 |
+|---|---|
+| `UPLOADED` | JSON 은 버킷에 있지만 접수되지 않음 (호출 안 함 · 또는 검증에서 거절) |
+| `QUEUED` · `RUNNING` | 진행 중. `stage` 줄에서 어느 단계인지 확인 |
+| `SUCCEEDED` | 완료. `url` 로 접속 |
+| `FAILED` | 실패. `error` 의 `step` · `stage` 와 `log` 주소 확인 → 원인 수정 후 번호를 올려 다시 요청 |
+| `NOT_FOUND` | 그런 요청 번호가 없음 |
+
+아래는 같은 내용을 `gcloud` 로 직접 보는 방법입니다(운영자용).
 
 ```bash
 # 실행 위치: infra-son01 · ~/GCP_SBX_Test03 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net
@@ -404,6 +447,65 @@ gcloud builds log "${BUILD_ID}" --project="${SBX_GKE_PROJECT}" --region="${REGIO
 
 ---
 
+## 포탈 연동 규격
+
+포탈은 **업로드 1번 + 호출 1번**으로 신청하고, **조회**로 결과를 받습니다. `run-request.sh` · `request-status.sh` 가 이 규격의 실행 예제입니다.
+
+| 순서 | 포탈이 하는 일 | 대상 |
+|---|---|---|
+| ① | 요청 JSON 업로드 (`ifGenerationMatch=0` · 덮어쓰기 금지) | `gs://gcp-sbx-gke01-sbxtest01-requests/approved/<요청번호>/request.json` |
+| ② | `POST <Cloud Run 주소>/provision` | 본문 `{"request_id": "<요청번호>"}` |
+| ③ | `GET <Cloud Run 주소>/requests/<요청번호>` 를 주기적으로 호출 (권장 1분) | 상태가 `SUCCEEDED` · `FAILED` 가 될 때까지 |
+
+**인증** · 모든 호출에 `Authorization: Bearer <ID 토큰>` 이 필요합니다. 토큰의 대상(audience)은 Cloud Run 주소이고, 호출 계정에 `roles/run.invoker` 가 있어야 합니다(1차 3-21).
+
+**요청 번호** · `REQ-` 로 시작하고 영문 대문자 · 숫자 · `-` 6 ~ 64자 (`^REQ-[A-Z0-9-]{6,64}$`). 한 번 쓴 번호는 다시 쓸 수 없습니다. JSON 안의 `request_id` 와 같아야 합니다.
+
+**`POST /provision` 응답**
+
+| 코드 | 본문 | 의미 |
+|---|---|---|
+| `202` | `{"request_id", "status": "ACCEPTED", "duplicate": false, "status_path": "/requests/<요청번호>", …}` | 접수됨. 빌드가 시작됨 |
+| `202` | `… "duplicate": true` | 이미 접수된 번호. 다시 실행하지 않음 (재시도해도 안전) |
+| `400` | `{"error": "<이유>", "request_id"}` | 형식 · 값 · 변경 불가 항목 위반. 아무것도 만들어지지 않음 |
+| `401` · `403` | — | 토큰 없음 · 호출 권한 없음 |
+| `500` | `{"error": "internal provisioning error"}` | 내부 오류. 같은 번호로 다시 호출 가능 |
+
+선택 항목: `approved_json_uri` (기본값은 위 ① 의 경로), `generation` · `sha256` (보내면 그 값과 일치하는지 검사).
+
+**`GET /requests/<요청번호>` 응답** (`200`)
+
+```json
+{
+  "request_id": "REQ-TEST-TASK01-012",
+  "status": "SUCCEEDED",
+  "task": "task01",
+  "action": "CREATE",
+  "origin": "NEW",
+  "project_id": "gcp-sbx-edp-task01",
+  "group_email": "pgrp-gcp-dev-task01@sonmap.net",
+  "namespace": "sbx-general-task01",
+  "running": true,
+  "urls": ["https://sbx.sonmap.net/general/task01/"],
+  "build": {"id": "428cdcc8-…", "status": "SUCCESS", "log_url": "https://console.cloud.google.com/…",
+            "steps": [{"id": "terraform", "status": "SUCCESS"}, {"id": "alb", "status": "SUCCESS"}]},
+  "stages": [{"stage": "group", "deployment": "sbxtest01-task01-e0f070bd-group", "state": "ACTIVE"}]
+}
+```
+
+| `status` | 포탈 화면 | 다음 동작 |
+|---|---|---|
+| `UPLOADED` | 접수 대기 | `POST /provision` 을 호출하지 않았거나 `400` 으로 거절됨 |
+| `ACCEPTED` · `QUEUED` | 대기 중 | 계속 조회 |
+| `RUNNING` | 생성 중 (`stages` 로 진행 단계 표시) | 계속 조회 |
+| `SUCCEEDED` | 완료 · `urls` 안내 | 조회 종료 |
+| `FAILED` | 실패 · `error.step` · `error.stage` 표시 | 조회 종료. 원인 수정 후 **새 번호**로 재신청 |
+| `NOT_FOUND` (`404`) | — | 요청 번호 확인 |
+
+`stages[].state` 는 Infrastructure Manager 의 상태(`ACTIVE` · `CREATING` · `UPDATING` · `FAILED`)이고, 아직 시작하지 않은 단계는 `NOT_CREATED` 입니다. `urls` 는 `SUCCEEDED` 일 때 접속할 수 있습니다.
+
+---
+
 ## 운영 — 중지 · 기동 · 증설 · 이미지 교체
 
 직전 요청을 복사해 `action` 을 `UPDATE` 로, `request_id` 를 새 값으로 바꾸고 원하는 값만 고쳐 2~4번을 반복합니다.
@@ -433,4 +535,6 @@ gcloud builds log "${BUILD_ID}" --project="${SBX_GKE_PROJECT}" --region="${REGIO
 | 7 | `cpu:memory = 1:8` 이 지정한 컴퓨트 클래스에서 그대로 배정되는지 | 클래스 또는 비율 변경 |
 | 8 | Infrastructure Manager(Private Pool)가 GKE DNS 엔드포인트와 Terraform 레지스트리에 닿는지 | 네트워크 송신 허용 요청 |
 | 10 | `gcloud infra-manager deployments apply` 의 `--tf-version-constraint` · `--labels` 가 현재 gcloud 에서 받아들여지는지 | 플래그 조정 |
+| 11 | `GET /requests/<요청번호>` 가 실제 Cloud Build · Infrastructure Manager 에서 상태를 읽는지 (로컬 테스트는 모의 객체로만 통과) | `find_build` · `stage_states` 수정 |
+| 12 | 예전에 접수된 요청(빌드 ID 기록 없음)을 빌드 태그로 찾는지 | 태그 필터 수정 |
 | 9 | Pod 가 0 일 때도 NEG 가 생성되는지 | 중지 상태 이전(`--stopped`) 시 순서 조정 |

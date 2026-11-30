@@ -7,7 +7,7 @@
 | 범위 | 명령서의 기본값 |
 |---|---|
 | 실행 위치 | 관리 VM `infra-son01`의 Test03 저장소 루트 |
-| 플랫폼 프로젝트 | `SBX_GKE_PROJECT=gcp-sbx-gke01` · GKE, ALB, Cloud Build, Cloud Run, Workflows, GCS |
+| 플랫폼 프로젝트 | `SBX_GKE_PROJECT=gcp-sbx-gke01` · GKE, ALB, Cloud Build, Cloud Run, GCS |
 | 이미지 저장소 | `AR_PROJECT=gcp-prod-edp-edge-509423` 의 Artifact Registry (기존 자원 사용, 저장소 `AR_REPOSITORY`) |
 | Shared VPC 호스트 | `VPC_HOST_PROJECT=gcp-prod-edp-hub-vpchost` · VPC, 서브넷, 방화벽, PSA |
 | 로그인 계정 | `ADMIN_ACCOUNT=user01@sonmap.net`, `VPC_ADMIN_ACCOUNT=admin@sonmap.net`, `AR_ACCOUNT=user01@sonmap.net` |
@@ -41,7 +41,7 @@
 | 13 | 3-10 ~ 3-12 | edge AR 확인, AR 권한 | Cloud Shell | edge 프로젝트 관리자 |
 | 14 | 3-13 ~ 3-16 | OAuth Secret — **테스트 중 건너뜀** | | |
 | 15 | 3-17 ~ 3-18 | Private Pool, GKE 클러스터 | `infra-son01` | admin · user01 |
-| 16 | 3-19 ~ 3-26 | 이미지 빌드, Cloud Run, Workflow | `infra-son01` | user01 → `tf-manager` 가장 |
+| 16 | 3-19 ~ 3-26 | 이미지 빌드, Cloud Run (요청 접수 · 결과 조회) | `infra-son01` | user01 → `tf-manager` 가장 |
 | 17 | 3-27 ~ | 내부 ALB, 인증서 | `infra-son01` | user01 → `tf-manager` 가장 |
 | 18 | 4장 | Infrastructure Manager 조건 점검, StorageClass, 헬스 체크 | `infra-son01` | user01 |
 | 19 | 다음 문서 | [2차 과제 자동화](../03.sandbox_deploy/README.md) · [기존 과제 이전](../05.migration/README.md) | | |
@@ -251,7 +251,7 @@ flowchart TD
     P --> E["조직·결제·그룹"]
     A --> A1["serviceusage · iam · iamcredentials"]
     B --> B1["servicenetworking · compute · container"]
-    C --> C1["cloudbuild · config · run · workflows"]
+    C --> C1["cloudbuild · config · run"]
     D --> D1["artifactregistry · storage · secretmanager · logging"]
     E --> E1["cloudresourcemanager · orgpolicy · cloudbilling · cloudidentity"]
 ```
@@ -265,7 +265,7 @@ export SBX_GKE_PROJECT="gcp-sbx-gke01"
 export ADMIN_ACCOUNT="user01@sonmap.net"
 gcloud services enable servicenetworking.googleapis.com serviceusage.googleapis.com iam.googleapis.com \
   iamcredentials.googleapis.com compute.googleapis.com container.googleapis.com \
-  cloudbuild.googleapis.com config.googleapis.com run.googleapis.com workflows.googleapis.com \
+  cloudbuild.googleapis.com config.googleapis.com run.googleapis.com \
   artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com \
   logging.googleapis.com cloudresourcemanager.googleapis.com cloudbilling.googleapis.com \
   cloudidentity.googleapis.com --project="${SBX_GKE_PROJECT}" --account="${ADMIN_ACCOUNT}"
@@ -289,7 +289,6 @@ gcloud services enable container.googleapis.com compute.googleapis.com iam.googl
 | Service Networking | VPC 와 Google 관리 네트워크 피어링 (Private Pool 의 PSA 대역) |
 | Infrastructure Manager (`config`) | 과제 Terraform 05 ~ 50 실행, State 보관 |
 | Cloud Run | Provisioner 실행, 이미지 받기 |
-| Workflows | 요청 워크플로 실행 |
 | GKE (`container`) | 노드 · 디스크 · Shared VPC 서브넷 사용 |
 
 > **이 절만 Cloud Shell 에서, admin 계정으로 실행합니다.**
@@ -305,7 +304,7 @@ gcloud config set project gcp-sbx-gke01
 PROJECT_NUMBER="402269387486"   # gcp-sbx-gke01 프로젝트 번호 (바뀌지 않음. 확인: gcloud projects describe gcp-sbx-gke01 --format='value(projectNumber)')
 echo "project number: ${PROJECT_NUMBER}"        # 숫자가 나와야 합니다
 
-for svc in cloudbuild servicenetworking config run workflows container; do
+for svc in cloudbuild servicenetworking config run container; do
   gcloud beta services identity create --service=${svc}.googleapis.com --project=gcp-sbx-gke01
 done
 
@@ -327,7 +326,7 @@ gcloud projects add-iam-policy-binding gcp-sbx-gke01 \
 
 | 계정 | 쓰는 곳 | 하는 일 |
 |---|---|---|
-| `sbx-manager` | Cloud Run (Provisioner) · Workflows | 요청 검증, 번들 생성, 배포 빌드 시작. 자원을 직접 만들지 않음 |
+| `sbx-manager` | Cloud Run (Provisioner) | 요청 검증, 번들 생성, 배포 빌드 시작, 결과 조회. 자원을 직접 만들지 않음 |
 | `tf-manager` | Infrastructure Manager · Cloud Build | 실제 자원 생성 (그룹 · 프로젝트 · 데이터 · GKE 워크로드 · ALB 연결). 명령서의 `--impersonate-service-account` 대상 |
 
 요청을 받는 쪽(`sbx-manager`)과 자원을 바꾸는 쪽(`tf-manager`)을 나눠, 요청 처리 쪽이 뚫려도 자원을 직접 바꿀 수 없게 합니다.
@@ -391,8 +390,6 @@ gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAcc
 gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${TF_MANAGER}" \
   --role=roles/run.admin --condition=None --account="${ADMIN_ACCOUNT}"
 gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${TF_MANAGER}" \
-  --role=roles/workflows.admin --condition=None --account="${ADMIN_ACCOUNT}"
-gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${TF_MANAGER}" \
   --role=roles/container.admin --condition=None --account="${ADMIN_ACCOUNT}"
 gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${TF_MANAGER}" \
   --role=roles/compute.viewer --condition=None --account="${ADMIN_ACCOUNT}"
@@ -426,11 +423,11 @@ Workspace 최고 관리자로 [admin.google.com/ac/roles](https://admin.google.c
 
 **부여 확인은 1-8 끝에서 합니다.** 확인 명령은 `user01` 이 `tf-manager` 를 가장해서 실행하는데, 그 가장 권한이 1-8 에서 생기기 때문입니다. 지금 실행하면 `iam.serviceAccounts.getAccessToken denied` 가 납니다.
 
-<a name="-5-sbx-manager-권한--요청-처리--workflow--build-제출"></a>
+<a name="-5-sbx-manager-권한--요청-처리--build-제출--결과-조회"></a>
 
-<a name="5-sbx-manager-권한--요청-처리--workflow--build-제출"></a>
+<a name="5-sbx-manager-권한--요청-처리--build-제출--결과-조회"></a>
 
-### 1-5. sbx-manager 권한 — 요청 처리 · Workflow · Build 제출
+### 1-5. sbx-manager 권한 — 요청 처리 · Build 제출 · 결과 조회
 
 ```bash
 # 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net
@@ -441,8 +438,9 @@ gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAcc
   --role=roles/cloudbuild.builds.editor --condition=None --account="${ADMIN_ACCOUNT}"
 gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${SBX_MANAGER}" \
   --role=roles/cloudbuild.workerPoolUser --condition=None --account="${ADMIN_ACCOUNT}"
+# 결과 조회(GET /requests/<요청번호>)에서 Infrastructure Manager 단계 상태를 읽습니다.
 gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${SBX_MANAGER}" \
-  --role=roles/workflows.invoker --condition=None --account="${ADMIN_ACCOUNT}"
+  --role=roles/config.viewer --condition=None --account="${ADMIN_ACCOUNT}"
 gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${SBX_MANAGER}" \
   --role=roles/logging.logWriter --condition=None --account="${ADMIN_ACCOUNT}"
 gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${SBX_MANAGER}" \
@@ -1819,7 +1817,7 @@ gcloud compute networks subnets list-usable --project=gcp-prod-edp-hub-vpchost \
 <details>
 <summary>내용 펼치기 / 접기</summary>
 
-GCS와 AR을 준비한 뒤 GKE와 배포 이미지를 구성합니다. 기존 Workflows 자동 배포를 사용한다면 해당 런타임 구간을 적용하고, 접속용 내부 ALB와 TLS도 준비합니다.
+GCS와 AR을 준비한 뒤 GKE와 배포 이미지를 구성합니다. 과제 요청을 받는 Cloud Run(Provisioner)을 배포하고, 접속용 내부 ALB와 TLS도 준비합니다.
 
 ```mermaid
 flowchart TD
@@ -1829,7 +1827,7 @@ flowchart TD
     C -->|보류| E["3-18절 · GKE Autopilot 확인"]
     D --> E
     E --> F["3-19절 · Bootstrap 이미지 준비"]
-    F --> G["3-20~3-26 · 기존 자동 배포용 Cloud Run·Workflows"]
+    F --> G["3-20~3-26 · 요청 접수 Cloud Run (Provisioner)"]
     F --> H["3-27~3-34 · 내부 ALB·TLS 구성"]
     G --> I["3-35절 · 필요 시 GitHub 트리거"]
     H --> J["4절 · JupyterHub 기동 및 접속 확인"]
@@ -1842,7 +1840,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     P["포털 또는 운영자"] -->|승인된 request.json 또는 group.json 저장| R["requests · 3-1~3-2"]
-    R -->|승인 요청 읽기| W["Workflow가 실행하는 배포 구성요소"]
+    R -->|승인 요청 읽기| W["Cloud Run Provisioner"]
     S["플랫폼 릴리스 Cloud Build"] -->|release.json과 소스 ZIP 게시| B["bundles · 3-3~3-4"]
     V["Provisioner"] -->|요청별 배포 번들 저장| B
     B -->|Terraform ZIP 읽기| I["Infrastructure Manager"]
@@ -2491,29 +2489,36 @@ gcloud builds submit . --project="${SBX_GKE_PROJECT}" --region="${REGION}" \
 
 ### 3-20. 요청 접수 서비스(Provisioner) 배포 — Cloud Run `run-sbxtest01-provisioner`
 
-**Provisioner** 는 과제 요청 JSON 을 받아 처리를 시작하는 작은 웹 서비스입니다(코드 `03.sandbox_deploy/03.1.request/main.py`). Cloud Run 에서 `sbx-manager` 계정으로 실행됩니다. 3-20 ~ 3-26 은 이 서비스와 그 앞의 Workflow 를 한 번 설치하는 절입니다.
+**Provisioner** 는 과제 요청을 받아 처리를 시작하고 결과를 알려 주는 작은 웹 서비스입니다(코드 `03.sandbox_deploy/03.1.request/main.py`). Cloud Run 에서 `sbx-manager` 계정으로 실행됩니다. **포탈은 이 서비스를 직접 호출합니다**(사이에 Workflow 를 두지 않습니다). 3-20 ~ 3-26 은 이 서비스를 한 번 설치하는 절입니다.
 
 ```mermaid
 flowchart LR
-    U["작업자 · 포털<br/>요청 JSON"] -->|"① 업로드"| RQ[("버킷 requests")]
-    U -->|"② 실행"| WF["Workflow<br/>workflow-sbxtest01-provision<br/>(3-23)"]
-    WF -->|"③ 호출 (3-21 권한)"| CR["Cloud Run<br/>run-sbxtest01-provisioner<br/>(3-20) · sbx-manager"]
-    CR -->|"④ 요청 읽기 · 검증"| RQ
-    CR -->|"⑤ 단계별 Terraform ZIP"| BU[("버킷 bundles")]
-    CR -->|"⑥ 빌드 시작"| CB["Cloud Build (Private Pool)<br/>tf-manager<br/>→ Infrastructure Manager · ALB"]
+    U["포탈<br/>(테스트: infra-son01 의 run-request.sh)"] -->|"① 요청 JSON 업로드"| RQ[("버킷 requests<br/>approved/요청번호/request.json")]
+    U -->|"② POST /provision (3-21 권한)"| CR["Cloud Run<br/>run-sbxtest01-provisioner<br/>(3-20) · sbx-manager"]
+    CR -->|"③ 요청 읽기 · 검증"| RQ
+    CR -->|"④ 단계별 Terraform ZIP"| BU[("버킷 bundles")]
+    CR -->|"⑤ 빌드 시작"| CB["Cloud Build (Private Pool)<br/>tf-manager<br/>→ Infrastructure Manager · ALB"]
+    U -->|"⑥ GET /requests/요청번호 (결과 조회)"| CR
 ```
+
+| 주소 | 용도 | 응답 |
+|---|---|---|
+| `POST /provision` | 요청 접수. 본문은 `{"request_id": "…"}` 하나면 됩니다 (`approved_json_uri` · `generation` · `sha256` 은 선택) | `202 ACCEPTED` (즉시) · `400` 검증 오류 |
+| `GET /requests/<요청번호>` | 결과 조회. 포탈이 주기적으로 호출 | `QUEUED` · `RUNNING` · `SUCCEEDED` · `FAILED` + 단계 상태 · 접속 주소 · 실패 위치 |
+| `GET /healthz` | 동작 확인 | `{"status":"ok"}` |
 
 | Provisioner 가 하는 일 | 내용 |
 |---|---|
 | 검증 | 요청 형식(schema 2.0), 환경 규칙(영역 · 이름 · 이미지 저장소 · 도메인), 이전 적용분과 비교 |
 | 번들 생성 | 요청이 관리하는 단계(05 ~ 50)의 Terraform ZIP 과 변수를 `bundles` 버킷에 저장 |
 | 빌드 시작 | Private Pool 에서 Infrastructure Manager 적용 → ALB 연결 빌드를 `tf-manager` 로 시작 |
+| 결과 조회 | 빌드 상태 · 단계별 배포 상태 · 접속 주소를 모아 응답 |
 
 | 옵션 | 뜻 |
 |---|---|
 | `--image …:bootstrap` | 3-19 에서 올린 이미지로 첫 배포. 이후 릴리스 게시 때 `:git-<커밋>` 으로 바뀜 |
 | `--service-account=sbx-manager` | 서비스의 실행 계정 |
-| `--no-allow-unauthenticated` | 아무나 호출 못 함. 3-21 에서 Workflow 만 호출 허용 |
+| `--no-allow-unauthenticated` | 아무나 호출 못 함. 3-21 에서 호출 계정(포탈)만 허용 |
 | `--env-vars-file=…/provisioner-env.yaml` | 프로젝트 · 버킷 · 영역 · 도메인 · 로그인 방식 등 환경 값 (저장소 파일) |
 | `--max-instances=2` | 요청 처리용이라 인스턴스는 적게 |
 
@@ -2539,7 +2544,14 @@ gcloud run deploy run-sbxtest01-provisioner --project="${SBX_GKE_PROJECT}" --reg
 
 <a name="21-run-services-add-iam-policy-binding-run-sbxtest01-provisioner--rolesruninvoker"></a>
 
-### 3-21. Provisioner 호출 권한 — Workflow 가 Cloud Run 을 부를 수 있게
+### 3-21. Provisioner 호출 권한 — 포탈(호출 계정)이 Cloud Run 을 부를 수 있게
+
+Cloud Run 은 `roles/run.invoker` 가 있는 계정의 ID 토큰만 받습니다. 테스트에서는 `user01` 이 `sbx-manager` 를 가장해 **포탈 역할**을 합니다. 운영에서는 포탈 전용 서비스 계정을 만들어 같은 역할을 줍니다.
+
+| 호출 계정 | 언제 | 필요한 것 |
+|---|---|---|
+| `sbx-manager` (user01 이 가장) | 테스트 · `run-request.sh` | 이 절의 `roles/run.invoker` + 1-8 의 가장 권한 |
+| 포탈 전용 서비스 계정 | 운영 | `roles/run.invoker` + 요청 버킷 `roles/storage.objectCreator` |
 
 ```bash
 # 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: tf-manager
@@ -2558,64 +2570,74 @@ gcloud run services add-iam-policy-binding run-sbxtest01-provisioner --project="
 
 <a name="22-run-services-describe-run-sbxtest01-provisioner"></a>
 
-### 3-22. Provisioner 배포 확인
+### 3-22. Provisioner 배포 확인 · 직접 호출
+
+Cloud Run 주소를 확인하고, 포탈 역할 계정의 ID 토큰으로 `/healthz` 를 호출합니다.
 
 ```bash
-# 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: tf-manager
-cd ~/GCP_SBX_Test03   # 저장소 루트에서 실행 (상대 경로 사용)
-export SBX_GKE_PROJECT="gcp-sbx-gke01"
-export REGION="asia-northeast3"
-export ADMIN_ACCOUNT="user01@sonmap.net"
-export TF_MANAGER="tf-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
-gcloud run services describe run-sbxtest01-provisioner --project="${SBX_GKE_PROJECT}" \
-  --region="${REGION}" '--format=value(status.url)' --account="${ADMIN_ACCOUNT}" \
-  --impersonate-service-account="${TF_MANAGER}"
-
-# ── Workflow 입력 파일 준비 ──
-# Cloud Run URL 조회가 성공했고 값이 비어 있지 않은지 확인합니다.
-# URL만 치환합니다. Workflows의 ${args}, ${response.body}는 그대로 유지합니다.
-# 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: tf-manager
-export PROVISIONER_URL="$(gcloud run services describe run-sbxtest01-provisioner --project="${SBX_GKE_PROJECT}" --region="${REGION}" --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${TF_MANAGER}" --format='value(status.url)')"
-mkdir -p .local
-sed "s|__PROVISIONER_URL__|${PROVISIONER_URL}|g" 03.sandbox_deploy/03.1.request/workflow.template.yaml > .local/workflow.yaml
-
-```
-
-<a name="-23-workflows-deploy-workflow-sbxtest01-provision"></a>
-
-<a name="23-workflows-deploy-workflow-sbxtest01-provision"></a>
-
-### 3-23. 요청 Workflow 배포 — `workflow-sbxtest01-provision`
-
-```bash
-# 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: tf-manager | 워크로드 실행: sbx-manager
+# 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: tf-manager · sbx-manager
 export SBX_GKE_PROJECT="gcp-sbx-gke01"
 export REGION="asia-northeast3"
 export ADMIN_ACCOUNT="user01@sonmap.net"
 export TF_MANAGER="tf-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
 export SBX_MANAGER="sbx-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
-gcloud workflows deploy workflow-sbxtest01-provision --project="${SBX_GKE_PROJECT}" \
-  --location="${REGION}" --service-account="${SBX_MANAGER}" --source=.local/workflow.yaml \
-  --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${TF_MANAGER}"
-
+export PROVISIONER_URL="$(gcloud run services describe run-sbxtest01-provisioner --project="${SBX_GKE_PROJECT}" --region="${REGION}" --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${TF_MANAGER}" --format='value(status.url)')"
+echo "PROVISIONER_URL=${PROVISIONER_URL}"
+export ID_TOKEN="$(gcloud auth print-identity-token --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${SBX_MANAGER}" --audiences="${PROVISIONER_URL}")"
+curl -sS "${PROVISIONER_URL}/healthz" -H "Authorization: Bearer ${ID_TOKEN}" -w '\nHTTP %{http_code}\n'
 ```
 
-<a name="-24-projects-add-iam-policy-binding-gcp-sbx-gke01--rolesworkflowsinvoker"></a>
+| 결과 | 의미 |
+|---|---|
+| `{"status":"ok"}` · `HTTP 200` | 배포 · 호출 권한 · 경로 모두 정상 |
+| `HTTP 401` · `403` | 3-21 의 `run.invoker` 또는 1-8 의 가장 권한 확인 |
+| 토큰 발급 오류 | `user01` 이 `sbx-manager` 를 가장할 권한이 없음 → 1-8 |
 
-<a name="24-projects-add-iam-policy-binding-gcp-sbx-gke01--rolesworkflowsinvoker"></a>
+<a name="-23-기존-workflow-삭제"></a>
 
-### 3-24. Workflow 실행 권한
+<a name="23-기존-workflow-삭제"></a>
+
+### 3-23. 기존 환경 정리 — Workflow 삭제 (예전 명령서로 만든 환경만)
+
+예전에는 호출하는 쪽과 Cloud Run 사이에 Workflow `workflow-sbxtest01-provision` 를 두었습니다. 이 Workflow 는 Cloud Run 을 한 번 호출해 응답을 그대로 돌려주는 역할뿐이라 없앴습니다. **처음 구축하는 환경은 이 절을 건너뜁니다.**
+
+```bash
+# 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: tf-manager
+export SBX_GKE_PROJECT="gcp-sbx-gke01"
+export REGION="asia-northeast3"
+export ADMIN_ACCOUNT="user01@sonmap.net"
+export OPERATOR_MEMBER="group:pgrp-gcp-sbx01@sonmap.net"
+export TF_MANAGER="tf-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
+export SBX_MANAGER="sbx-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
+# ① Workflow 삭제 (없으면 NOT_FOUND · 무시)
+gcloud workflows delete workflow-sbxtest01-provision --project="${SBX_GKE_PROJECT}" --location="${REGION}" \
+  --quiet --account="${ADMIN_ACCOUNT}" --impersonate-service-account="${TF_MANAGER}"
+# ② Workflow 실행 권한 회수 (부여된 적이 없으면 not found 오류가 나며, 무시합니다)
+gcloud projects remove-iam-policy-binding "${SBX_GKE_PROJECT}" --member="${OPERATOR_MEMBER}" \
+  --role=roles/workflows.invoker --condition=None --account="${ADMIN_ACCOUNT}" \
+  --impersonate-service-account="${TF_MANAGER}"
+gcloud projects remove-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${SBX_MANAGER}" \
+  --role=roles/workflows.invoker --condition=None --account="${ADMIN_ACCOUNT}" \
+  --impersonate-service-account="${TF_MANAGER}"
+```
+
+<a name="-24-sbx-manager-config-viewer"></a>
+
+<a name="24-sbx-manager-config-viewer"></a>
+
+### 3-24. 결과 조회 권한 — 기존 환경에 추가 (1-5 를 예전 명령서로 실행한 환경만)
+
+결과 조회(`GET /requests/<요청번호>`)는 Infrastructure Manager 의 단계별 상태를 읽습니다. 1-5 에 `roles/config.viewer` 가 추가되었으므로, 그 전에 구축한 환경은 여기서 한 번 부여합니다. 이 권한이 없어도 조회는 동작하고, 응답의 `stages` 만 비어 나옵니다.
 
 ```bash
 # 실행 위치: infra-son01 | 대상: gcp-sbx-gke01 | 실행 계정: user01@sonmap.net | 가장: tf-manager
 export SBX_GKE_PROJECT="gcp-sbx-gke01"
 export ADMIN_ACCOUNT="user01@sonmap.net"
-export OPERATOR_MEMBER="group:pgrp-gcp-sbx01@sonmap.net"
 export TF_MANAGER="tf-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
-gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="${OPERATOR_MEMBER}" \
-  --role=roles/workflows.invoker --condition=None --account="${ADMIN_ACCOUNT}" \
+export SBX_MANAGER="sbx-manager@gcp-sbx-gke01.iam.gserviceaccount.com"
+gcloud projects add-iam-policy-binding "${SBX_GKE_PROJECT}" --member="serviceAccount:${SBX_MANAGER}" \
+  --role=roles/config.viewer --condition=None --account="${ADMIN_ACCOUNT}" \
   --impersonate-service-account="${TF_MANAGER}"
-
 ```
 
 <a name="-25-storage-buckets-add-iam-policy-binding-gsgcp-sbx-gke01-sbxtest01-requests--rolesstorageobjectadmin"></a>
@@ -3215,7 +3237,7 @@ cd ~/GCP_SBX_Test03   # 저장소 루트에서 실행 (상대 경로 사용)
 #   --impersonate-service-account="${TF_MANAGER}"
 
 # 다음: 4절 과제 Pod 실행 준비 → 2차 배포
-# Build 설정은 03.sandbox_deploy/03.3.gke/cloudbuild에, Cloud Run과 Workflows 설정은 03.sandbox_deploy/03.1.request에 있습니다.
+# Build 설정은 03.sandbox_deploy/03.3.gke/cloudbuild에, Cloud Run 설정은 03.sandbox_deploy/03.1.request에 있습니다.
 ```
 
 </details>

@@ -64,13 +64,10 @@ class CommandbookTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, (name, result.stderr))
 
     @unittest.skip('Test02 에서 이미 명령서와 어긋나 있던 검사. 명령서 블록을 실제 실행하므로 정리 필요')
-    def test_expansion_and_workflow_rendering_without_cloud_access(self):
+    def test_expansion_without_cloud_access(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / 'bin').mkdir()
-            workflow = Path('03.sandbox_deploy/03.1.request/workflow.template.yaml')
-            (work / workflow.parent).mkdir(parents=True)
-            shutil.copyfile(ROOT / workflow, work / workflow)
             stub = work / 'bin/gcloud'
             stub.write_text('''#!/bin/sh
 printf '%s\\n' "$*" >> "$GCLOUD_TEST_LOG"
@@ -87,14 +84,6 @@ esac
             env.pop('COMMIT_SHA', None)
             result = subprocess.run(['bash'], input=script, cwd=work, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            rendered = (work / '.local/workflow.yaml').read_text()
-            self.assertNotIn('__PROVISIONER_URL__', rendered)
-            self.assertIn('https://provisioner.example.run.app/provision', rendered)
-            self.assertIn('${args}', rendered)
-            self.assertIn('${response.body}', rendered)
-            workflow = yaml.safe_load(rendered)
-            auth = workflow['main']['steps'][0]['invoke']['args']['auth']
-            self.assertEqual(auth['audience'], 'https://provisioner.example.run.app')
             calls = (work / 'calls.log').read_text().splitlines()
             creates = [c for c in calls if c.startswith('iam service-accounts create ')]
             self.assertEqual(len(creates), 2)
@@ -108,7 +97,7 @@ esac
             self.assertIn('_RELEASE_ID=git-$SHORT_SHA,_COMMIT_SHA=$COMMIT_SHA', '\n'.join(blocks(FOUNDATION_SECTIONS[3])))
             self.assertFalse(any('${' in c for c in calls))
             for call in calls:
-                if call.startswith(('compute ', 'storage ', 'builds ', 'run ', 'workflows ')):
+                if call.startswith(('compute ', 'storage ', 'builds ', 'run ')):
                     network_admin_call = call.startswith('compute ') and (('--project=gcp-prod-edp-hub-vpchost' in call) or call.startswith('compute shared-vpc ')) and '--impersonate-service-account=' not in call
                     pool_admin_call = call.startswith('builds worker-pools ')
                     if network_admin_call or pool_admin_call:

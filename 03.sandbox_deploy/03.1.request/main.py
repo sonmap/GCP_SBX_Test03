@@ -136,16 +136,32 @@ def parse_gs_uri(uri: str) -> tuple[str, str]:
     return bucket, name
 
 
-def download_approved_request(uri: str, generation: int, expected_sha256: str) -> tuple[dict, bytes]:
+def download_approved_request(
+    uri: str, generation: int | None = None, expected_sha256: str | None = None
+) -> tuple[dict, bytes]:
+    """Reads the approved request.
+
+    generation and expected_sha256 are optional: a caller (the portal) that only
+    uploads the JSON and calls this service does not have to compute them. The
+    object is always read at one pinned generation, so what was validated is
+    exactly what gets applied.
+    """
     bucket_name, object_name = parse_gs_uri(uri)
     if bucket_name != os.environ["REQUEST_BUCKET"]:
         raise ValueError("request bucket is not allowed")
 
-    blob = storage.Client().bucket(bucket_name).blob(object_name, generation=generation)
+    bucket = storage.Client().bucket(bucket_name)
+    if generation is None:
+        current = bucket.get_blob(object_name)
+        if current is None:
+            raise ValueError("approved request JSON was not found")
+        generation = current.generation
+    blob = bucket.blob(object_name, generation=generation)
     raw = blob.download_as_bytes()
-    actual_hash = hashlib.sha256(raw).hexdigest()
-    if not hmac.compare_digest(actual_hash, expected_sha256.lower()):
-        raise ValueError("request sha256 mismatch")
+    if expected_sha256:
+        actual_hash = hashlib.sha256(raw).hexdigest()
+        if not hmac.compare_digest(actual_hash, expected_sha256.lower()):
+            raise ValueError("request sha256 mismatch")
 
     payload = json.loads(raw)
     errors = sorted(VALIDATOR.iter_errors(payload), key=lambda error: list(error.path))
@@ -550,9 +566,11 @@ def start_build_once(payload: dict, request_uri: str, bundle_prefix: str) -> tup
     lock.reload()
     generation = lock.generation
     try:
-        operation = start_build(payload, request_uri, bundle_prefix).operation.name
+        started = start_build(payload, request_uri, bundle_prefix)
+        operation = started.operation.name
         dispatched = json.dumps({
             "request_id": payload["request_id"], "status": "DISPATCHED", "operation": operation,
+            "build_id": build_id_of(started),
         }).encode()
         lock.upload_from_string(
             dispatched, content_type="application/json", if_generation_match=generation
@@ -563,23 +581,176 @@ def start_build_once(payload: dict, request_uri: str, bundle_prefix: str) -> tup
         raise
 
 
+def build_id_of(started) -> str:
+    """Build ID of a just-created build, or "" when the client does not expose it."""
+    try:
+        return started.metadata.build.id or ""
+    except AttributeError:
+        return ""
+
+
+# Cloud Build status -> status reported to the caller.
+BUILD_STATUS = {
+    "PENDING": "QUEUED", "QUEUED": "QUEUED", "WORKING": "RUNNING", "SUCCESS": "SUCCEEDED",
+    "FAILURE": "FAILED", "INTERNAL_ERROR": "FAILED", "TIMEOUT": "FAILED",
+    "CANCELLED": "FAILED", "EXPIRED": "FAILED",
+}
+
+
+def enum_name(value) -> str:
+    return getattr(value, "name", None) or str(value)
+
+
+def find_dispatch(request_id: str) -> tuple[str, dict] | None:
+    """Bundle prefix and dispatch record of a request, newest release first."""
+    bucket = storage.Client().bucket(os.environ["BUNDLE_BUCKET"])
+    found = [
+        blob for blob in bucket.list_blobs(prefix=f"requests/{request_id}/")
+        if blob.name.endswith("/dispatch.json")
+    ]
+    if not found:
+        return None
+    newest = max(found, key=lambda blob: blob.updated or 0)
+    return newest.name.rsplit("/", 1)[0], json.loads(newest.download_as_bytes())
+
+
+def find_build(request_id: str, build_id: str = ""):
+    project = os.environ["SBX_GKE_PROJECT"]
+    region = os.environ["GCP_REGION"]
+    client = cloudbuild_v1.CloudBuildClient(
+        client_options=ClientOptions(api_endpoint=f"{region}-cloudbuild.googleapis.com")
+    )
+    parent = f"projects/{project}/locations/{region}"
+    if build_id:
+        return client.get_build(request=cloudbuild_v1.GetBuildRequest(
+            name=f"{parent}/builds/{build_id}", project_id=project, id=build_id,
+        ))
+    # Requests dispatched before build_id was recorded are found by their tag.
+    builds = client.list_builds(request=cloudbuild_v1.ListBuildsRequest(
+        parent=parent, project_id=project, filter=f'tags="{request_id.lower()[:128]}"',
+    ))
+    return next(iter(builds), None)
+
+
+def stage_states(payload: dict) -> list[dict]:
+    """Infrastructure Manager state of each stage. Best effort: [] when it cannot be read."""
+    try:
+        import google.auth
+        from google.auth.transport.requests import AuthorizedSession
+
+        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        session = AuthorizedSession(credentials)
+        project = os.environ["SBX_GKE_PROJECT"]
+        region = os.environ["GCP_REGION"]
+        states = []
+        for stage in enabled_stages(payload):
+            name = deployment_name(payload, stage)
+            response = session.get(
+                f"https://config.googleapis.com/v1/projects/{project}/locations/{region}/deployments/{name}",
+                timeout=10,
+            )
+            if response.status_code == 200:
+                state = response.json().get("state", "UNKNOWN")
+            elif response.status_code == 404:
+                state = "NOT_CREATED"
+            else:
+                # No permission (roles/config.viewer) or an API error: report nothing
+                # rather than a wrong state.
+                raise RuntimeError(f"deployment lookup returned {response.status_code}")
+            states.append({"stage": STAGES[stage][1], "deployment": name, "state": state})
+        return states
+    except Exception:
+        app.logger.warning("stage states are unavailable", exc_info=True)
+        return []
+
+
+def request_summary(payload: dict) -> dict:
+    workload = payload["workload"]
+    return {
+        "task": payload["task"]["name"],
+        "action": payload["action"],
+        "origin": payload["task"]["origin"],
+        "project_id": payload["project"]["project_id"],
+        "group_email": payload["identity"]["group_email"],
+        "namespace": workload["namespace"],
+        "running": workload["running"],
+        "urls": [f"https://{item['host']}{item['base_path']}" for item in workload["containers"]],
+    }
+
+
+def request_status(request_id: str) -> tuple[dict, int]:
+    found = find_dispatch(request_id)
+    if found is None:
+        uploaded = storage.Client().bucket(os.environ["REQUEST_BUCKET"]).get_blob(
+            f"approved/{request_id}/request.json"
+        )
+        if uploaded is None:
+            return {"request_id": request_id, "status": "NOT_FOUND"}, 404
+        # The JSON is in the bucket but /provision has not accepted it (not called, or rejected).
+        return {"request_id": request_id, "status": "UPLOADED"}, 200
+
+    prefix, dispatch = found
+    bucket = storage.Client().bucket(os.environ["BUNDLE_BUCKET"])
+    payload = json.loads(bucket.blob(f"{prefix}/approved-request.json").download_as_bytes())
+    result = {"request_id": request_id, "status": "ACCEPTED", **request_summary(payload)}
+
+    build = find_build(request_id, dispatch.get("build_id", ""))
+    if build is None:
+        return result, 200
+    build_status = enum_name(build.status)
+    steps = [{"id": step.id, "status": enum_name(step.status)} for step in build.steps]
+    result["status"] = BUILD_STATUS.get(build_status, "RUNNING")
+    result["build"] = {
+        "id": build.id, "status": build_status, "log_url": build.log_url, "steps": steps,
+    }
+    result["stages"] = stage_states(payload)
+    if result["status"] == "FAILED":
+        failed_step = next((step["id"] for step in steps if step["status"] not in ("SUCCESS", "QUEUED")), "")
+        failed_stage = next((item["stage"] for item in result["stages"] if item["state"] == "FAILED"), "")
+        result["error"] = {
+            "step": failed_step, "stage": failed_stage,
+            "message": f"build {build_status.lower()}" + (f" at stage {failed_stage}" if failed_stage else ""),
+        }
+    return result, 200
+
+
 @app.get("/healthz")
 def healthz():
     return {"status": "ok"}
 
 
+@app.get("/requests/<request_id>")
+def get_request(request_id: str):
+    """Result for the caller (the portal polls this): status, stages, URLs, failure."""
+    if not REQUEST_RE.fullmatch(request_id):
+        return jsonify(error="invalid request_id"), 400
+    try:
+        body, code = request_status(request_id)
+    except Exception:
+        app.logger.exception("status lookup failed")
+        return jsonify(error="internal status error", request_id=request_id), 500
+    return jsonify(body), code
+
+
 @app.post("/provision")
 def provision():
+    """Accepts one approved request. The JSON is already in the request bucket.
+
+    Body: request_id (required); approved_json_uri, generation, sha256 (optional).
+    """
     body = request.get_json(silent=True) or {}
     request_id = body.get("request_id", "")
     if not REQUEST_RE.fullmatch(request_id):
         return jsonify(error="invalid request_id"), 400
     try:
-        request_uri = body["approved_json_uri"]
-        _, request_object = parse_gs_uri(request_uri)
-        if request_object != f"approved/{request_id}/request.json":
+        request_object = f"approved/{request_id}/request.json"
+        request_uri = body.get("approved_json_uri") or f"gs://{os.environ['REQUEST_BUCKET']}/{request_object}"
+        if parse_gs_uri(request_uri)[1] != request_object:
             raise ValueError("approved_json_uri must use approved/<request_id>/request.json")
-        payload, raw = download_approved_request(request_uri, int(body["generation"]), body["sha256"])
+        generation = body.get("generation")
+        payload, raw = download_approved_request(
+            request_uri, int(generation) if generation not in (None, "") else None, body.get("sha256"),
+        )
         if payload["request_id"] != request_id:
             raise ValueError("request_id does not match approved JSON")
         validate_against_applied(payload, load_applied_request(payload["task"]["name"]))
@@ -593,4 +764,5 @@ def provision():
     return jsonify(
         request_id=request_id, status="ACCEPTED", bundle_prefix=bundle_prefix,
         operation=operation, duplicate=duplicate, bundle_count=len(manifest["bundles"]),
+        status_path=f"/requests/{request_id}",
     ), 202
